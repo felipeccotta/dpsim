@@ -170,6 +170,15 @@ void DP::Ph1::SynchronGeneratorTrStab::createSubComponents() {
     return;
   mSubCompCreated = true;
 
+  // With a stator resistance the internal branch is Ep -- Rs -- X'd --
+  // terminal, which needs a third virtual node between Rs and X'd. Without
+  // it, mEp would be initialized with an Rs voltage drop that the network
+  // does not contain, and the machine would leave the power-flow operating
+  // point.
+  const Bool hasStatorResistance = **mRs > 0.;
+  if (hasStatorResistance)
+    setVirtualNodeNumber(3);
+
   // Create the inner voltage source (Ep).  Parameters (mEp) depend on the
   // power-flow solution and are not yet known here; they are applied in
   // initializeFromNodesAndTerminals after the static calculation.
@@ -182,10 +191,20 @@ void DP::Ph1::SynchronGeneratorTrStab::createSubComponents() {
                      MNA_SUBCOMP_TASK_ORDER::TASK_AFTER_PARENT,
                      MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT, true);
 
+  auto inductorNode = mVirtualNodes[0];
+  if (hasStatorResistance) {
+    mSubResistor = DP::Ph1::Resistor::make(**mName + "_res", mLogLevel);
+    mSubResistor->setParameters(**mRs);
+    mSubResistor->connect({mVirtualNodes[0], mVirtualNodes[2]});
+    addMNASubComponent(mSubResistor, MNA_SUBCOMP_TASK_ORDER::TASK_AFTER_PARENT,
+                       MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT, false);
+    inductorNode = mVirtualNodes[2];
+  }
+
   // Create the inner inductor representing X'd.
   mSubInductor = DP::Ph1::Inductor::make(**mName + "_ind", mLogLevel);
   mSubInductor->setParameters(mLpd);
-  mSubInductor->connect({mVirtualNodes[0], terminal(0)->node()});
+  mSubInductor->connect({inductorNode, terminal(0)->node()});
   addMNASubComponent(mSubInductor, MNA_SUBCOMP_TASK_ORDER::TASK_AFTER_PARENT,
                      MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT, true);
 }
@@ -226,6 +245,9 @@ void DP::Ph1::SynchronGeneratorTrStab::initializeParentFromNodesAndTerminals(
 
   // Initialize node between X'd and Ep
   mVirtualNodes[0]->setInitialVoltage(**mEp);
+  // Initialize node between Rs and X'd
+  if (mSubResistor)
+    mVirtualNodes[2]->setInitialVoltage(**mEp + **mRs * (**mIntfCurrent)(0, 0));
 
   // Set emf on the already-created voltage source; the framework's generic
   // sub-init loop will initialize it after this hook returns.
@@ -298,18 +320,22 @@ void DP::Ph1::SynchronGeneratorTrStab::mnaParentInitialize(
     mDirectCurrent = MatrixComp::Zero(mNumFreqs, 1);
     mDirectVoltage = MatrixComp::Zero(mNumFreqs, 1);
     for (UInt freq = 0; freq < mNumFreqs; ++freq) {
-      const Real b = timeStep * 2. * PI * mFrequencies(freq, 0) / 2.;
-      const Real a = timeStep / (2. * mLpd);
-      mDirectAdmittance(freq, 0) =
-          Complex(a / (1. + b * b), -a * b / (1. + b * b));
-      mDirectPreviousCurrentFactor(freq, 0) =
-          Complex((1. - b * b) / (1. + b * b), -2. * b / (1. + b * b));
-      mDirectVoltage(freq, 0) = (**mIntfVoltage)(0, freq) - **mEp;
+      // Trapezoidal companion model of the stator branch Rs + jX'd between
+      // the emf node and the terminal:
+      //   i(k+1) = Y v(k+1) + Y v(k) + F i(k)
+      //   Y = dt / (2 L + dt Z),  F = (2 L - dt Z) / (2 L + dt Z),
+      //   Z = Rs + j omega L
+      // For Rs = 0 this is the companion model of DP::Ph1::Inductor.
       const Real harmonicOmega = 2. * PI * mFrequencies(freq, 0);
-      mDirectCurrent(freq, 0) =
-          harmonicOmega != 0.
-              ? mDirectVoltage(freq, 0) / Complex(0., harmonicOmega * mLpd)
-              : (**mIntfCurrent)(0, freq);
+      const Complex branchImpedance(**mRs, harmonicOmega * mLpd);
+      const Complex denominator = 2. * mLpd + timeStep * branchImpedance;
+      mDirectAdmittance(freq, 0) = timeStep / denominator;
+      mDirectPreviousCurrentFactor(freq, 0) =
+          (2. * mLpd - timeStep * branchImpedance) / denominator;
+      mDirectVoltage(freq, 0) = (**mIntfVoltage)(0, freq) - **mEp;
+      mDirectCurrent(freq, 0) = std::abs(branchImpedance) > 0.
+                                    ? mDirectVoltage(freq, 0) / branchImpedance
+                                    : (**mIntfCurrent)(0, freq);
     }
   } else {
     mMnaTasks.push_back(std::make_shared<AddBStep>(*this));
