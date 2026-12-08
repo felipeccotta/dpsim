@@ -58,6 +58,13 @@ protected:
   std::vector<const Matrix *> mRightVectorStamps;
   /// True after createSubComponents() runs; prevents double-construction.
 
+  /// The series branch only contains the elements that are present. R and L
+  /// together are connected through a virtual node.
+  Bool hasSeriesResistance() { return **mSeriesRes > 0.; }
+  Bool hasSeriesInductance() { return **mSeriesInd > 0.; }
+  /// Update voltages and currents of the direct (no subcomponent) model.
+  void directUpdateFromSolution(const Matrix &solution);
+
 public:
   /// Defines UID, name and logging level
   PiLine(String uid, String name, Logger::Level logLevel = Logger::Level::off);
