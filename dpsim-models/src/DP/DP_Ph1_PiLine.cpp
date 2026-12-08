@@ -228,6 +228,9 @@ void DP::Ph1::PiLine::mnaParentApplyRightSideVectorStamp(Matrix &rightVector) {
         mDirectCapPrevVoltageFactor(freq, 0) * mDirectCapVoltage1(freq, 0);
     Math::setVectorElement(rightVector, virtualNode(0)->matrixNodeIndex(),
                            mDirectSeriesHistory(freq, 0), mNumFreqs, freq);
+    if (terminalNotGrounded(0))
+      Math::setVectorElement(rightVector, terminal0,
+                             -mDirectCapHistory0(freq, 0), mNumFreqs, freq);
     if (terminalNotGrounded(1))
       Math::setVectorElement(rightVector, terminal1,
                              -mDirectSeriesHistory(freq, 0) -
