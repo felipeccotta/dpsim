@@ -69,6 +69,25 @@ void DP::Ph1::Shunt::initializeParentFromNodesAndTerminals(Real frequency) {
     }
   }
 
+  // Negative susceptance (inductive shunt, e.g. a shunt reactor). Without
+  // this branch the reactor was silently dropped from the DP network, which
+  // removed its reactive power consumption and raised the bus voltages.
+  // Mirrors EMT::Ph3::Shunt: B = -1 / (omega * L)  ->  L = -1 / (omega * B).
+  if (**mSusceptance < 0) {
+    mDirectInductance = -1. / (omega * **mSusceptance);
+    if (mUseSubcomponents) {
+      mSubInductor =
+          std::make_shared<DP::Ph1::Inductor>(**mName + "_ind", mLogLevel);
+      mSubInductor->setParameters(mDirectInductance);
+      mSubInductor->connect(SimNode::List{SimNode::GND, mTerminals[0]->node()});
+      mSubInductor->initialize(mFrequencies);
+      mSubInductor->initializeFromNodesAndTerminals(frequency);
+      addMNASubComponent(mSubInductor,
+                         MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT,
+                         MNA_SUBCOMP_TASK_ORDER::TASK_BEFORE_PARENT, true);
+    }
+  }
+
   SPDLOG_LOGGER_INFO(mSLog,
                      "\n--- Initialization from powerflow ---"
                      "\nVoltage across: {:s}"
@@ -86,21 +105,40 @@ void DP::Ph1::Shunt::mnaParentInitialize(Real omega, Real timeStep,
   mDirectPrevVoltCoeff = MatrixComp::Zero(mNumFreqs, 1);
   mDirectCapCurrent = MatrixComp::Zero(mNumFreqs, 1);
   mDirectHistory = MatrixComp::Zero(mNumFreqs, 1);
-  if (mUseSubcomponents || mDirectCapacitance <= 0.)
+  mDirectIndCond = MatrixComp::Zero(mNumFreqs, 1);
+  mDirectIndPrevCurrFac = MatrixComp::Zero(mNumFreqs, 1);
+  mDirectIndCurrent = MatrixComp::Zero(mNumFreqs, 1);
+  mDirectIndHistory = MatrixComp::Zero(mNumFreqs, 1);
+  if (mUseSubcomponents)
     return;
 
   for (UInt freq = 0; freq < mNumFreqs; ++freq) {
-    const Real capacitiveConductance = 2. * mDirectCapacitance / timeStep;
-    const Real harmonicSusceptance =
-        2. * PI * mFrequencies(freq, 0) * mDirectCapacitance;
-    mDirectEquivCond(freq, 0) =
-        Complex(capacitiveConductance, harmonicSusceptance);
-    mDirectPrevVoltCoeff(freq, 0) =
-        Complex(capacitiveConductance, -harmonicSusceptance);
-    if (freq == 0)
-      mDirectCapCurrent(freq, 0) =
-          Complex(0., 2. * PI * mFrequencies(freq, 0) * mDirectCapacitance) *
-          (**mIntfVoltage)(0, 0);
+    const Real harmonicOmega = 2. * PI * mFrequencies(freq, 0);
+    if (mDirectCapacitance > 0.) {
+      const Real capacitiveConductance = 2. * mDirectCapacitance / timeStep;
+      const Real harmonicSusceptance = harmonicOmega * mDirectCapacitance;
+      mDirectEquivCond(freq, 0) =
+          Complex(capacitiveConductance, harmonicSusceptance);
+      mDirectPrevVoltCoeff(freq, 0) =
+          Complex(capacitiveConductance, -harmonicSusceptance);
+      if (freq == 0)
+        mDirectCapCurrent(freq, 0) =
+            Complex(0., harmonicOmega * mDirectCapacitance) *
+            (**mIntfVoltage)(0, 0);
+    }
+    if (mDirectInductance > 0.) {
+      // Trapezoidal companion model of DP::Ph1::Inductor
+      const Real a = timeStep / (2. * mDirectInductance);
+      const Real b = timeStep * harmonicOmega / 2.;
+      mDirectIndCond(freq, 0) =
+          Complex(a / (1. + b * b), -a * b / (1. + b * b));
+      mDirectIndPrevCurrFac(freq, 0) =
+          Complex((1. - b * b) / (1. + b * b), -2. * b / (1. + b * b));
+      if (freq == 0)
+        mDirectIndCurrent(freq, 0) =
+            (**mIntfVoltage)(0, 0) /
+            Complex(0., harmonicOmega * mDirectInductance);
+    }
   }
 }
 
@@ -109,8 +147,9 @@ void DP::Ph1::Shunt::mnaParentApplySystemMatrixStamp(
   if (mUseSubcomponents)
     return;
   for (UInt freq = 0; freq < mNumFreqs; ++freq) {
-    const Complex admittance =
-        Complex(**mConductance, 0.) + mDirectEquivCond(freq, 0);
+    const Complex admittance = Complex(**mConductance, 0.) +
+                               mDirectEquivCond(freq, 0) +
+                               mDirectIndCond(freq, 0);
     MNAStampUtils::stampAdmittance(admittance, systemMatrix, matrixNodeIndex(0),
                                    0, terminalNotGrounded(0), false, mSLog,
                                    mNumFreqs, freq);
@@ -118,13 +157,23 @@ void DP::Ph1::Shunt::mnaParentApplySystemMatrixStamp(
 }
 
 void DP::Ph1::Shunt::mnaParentApplyRightSideVectorStamp(Matrix &rightVector) {
-  if (mUseSubcomponents || mDirectCapacitance <= 0.)
+  if (mUseSubcomponents ||
+      (mDirectCapacitance <= 0. && mDirectInductance <= 0.))
     return;
   for (UInt freq = 0; freq < mNumFreqs; ++freq) {
-    const Complex history =
-        -mDirectCapCurrent(freq, 0) -
-        mDirectPrevVoltCoeff(freq, 0) * (**mIntfVoltage)(0, freq);
-    mDirectHistory(freq, 0) = history;
+    const Complex voltage = (**mIntfVoltage)(0, freq);
+    Complex history = 0.;
+    if (mDirectCapacitance > 0.) {
+      mDirectHistory(freq, 0) =
+          -mDirectCapCurrent(freq, 0) - mDirectPrevVoltCoeff(freq, 0) * voltage;
+      history += mDirectHistory(freq, 0);
+    }
+    if (mDirectInductance > 0.) {
+      mDirectIndHistory(freq, 0) =
+          mDirectIndCond(freq, 0) * voltage +
+          mDirectIndPrevCurrFac(freq, 0) * mDirectIndCurrent(freq, 0);
+      history += mDirectIndHistory(freq, 0);
+    }
     if (terminalNotGrounded(0))
       Math::setVectorElement(rightVector, matrixNodeIndex(0), -history,
                              mNumFreqs, freq);
@@ -177,8 +226,13 @@ void DP::Ph1::Shunt::mnaCompUpdateCurrent(const Matrix &leftVector) {
               ? mDirectEquivCond(freq, 0) * voltage + mDirectHistory(freq, 0)
               : Complex(0., 0.);
       mDirectCapCurrent(freq, 0) = capCurrent;
+      const Complex indCurrent =
+          mDirectInductance > 0.
+              ? mDirectIndCond(freq, 0) * voltage + mDirectIndHistory(freq, 0)
+              : Complex(0., 0.);
+      mDirectIndCurrent(freq, 0) = indCurrent;
       (**mIntfCurrent)(0, freq) =
-          Complex(**mConductance, 0.) * voltage + capCurrent;
+          Complex(**mConductance, 0.) * voltage + capCurrent + indCurrent;
     }
     return;
   }
@@ -188,4 +242,6 @@ void DP::Ph1::Shunt::mnaCompUpdateCurrent(const Matrix &leftVector) {
     (**mIntfCurrent)(0, 0) += mSubResistor->intfCurrent()(0, 0);
   if (**mSusceptance > 0)
     (**mIntfCurrent)(0, 0) += mSubCapacitor->intfCurrent()(0, 0);
+  if (**mSusceptance < 0)
+    (**mIntfCurrent)(0, 0) += mSubInductor->intfCurrent()(0, 0);
 }
